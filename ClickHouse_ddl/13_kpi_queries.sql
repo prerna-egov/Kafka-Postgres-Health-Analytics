@@ -1770,3 +1770,685 @@ FROM dm_itn_household_deliveries
 WHERE campaign_number = {campaign_number:String}
   AND is_delivered
 GROUP BY product_name;
+
+
+-- ============================================================================
+-- ITN DSS -- BEDNETS-ICCD DASHBOARD QUERIES
+-- ============================================================================
+-- Dashboards national- / provincial- / district-health-dashboard-bednets-iccd
+-- in health-campaign-config branch PROD, egov-dss-dashboards/<tenant>/
+-- dashboard-analytics. Three tenants were compared: bo (Borno), gabon and ko
+-- (Kogi). The layout is identical; where chart logic differs, bo and gabon
+-- agree and ko is the outlier (newer stock model, household coverage on
+-- registered households). The queries below follow bo / gabon; ko variants
+-- are noted where they differ (D9, D23, D38, D39, D40).
+-- D-numbers below; each names the DSS chart id(s) it serves. Where an existing
+-- KPI above already answers the chart it is referenced, not repeated.
+--
+-- BOUNDARY LEVELS. DSS keys -> mart columns (the ko keys; Gabon uses Pays /
+-- Regions sanitaires / Departements sanitaires / Formations sanitaire /
+-- Villages/quartiers / Spp/Sfd -- confirm the order with boundary_hierarchy_dim):
+--   country -> level_one_code     state -> level_two_code     lga -> level_three_code
+--   ward    -> level_four_code    community -> level_five_code
+--   Distribution Hub -> level_six_code
+-- Queries are written for the provincial board ({province} = a level_two_code,
+-- rows per lga). The district board is the same query one level down: filter
+-- level_three_code = {district:String} and group by level_four_code.
+--
+-- TARGETS. DSS "exists(<level>) AND NOT exists(<next level>)" is the target row
+-- AT that level: dm_targets_base WHERE node_level = <N>. State = 2, lga = 3, ...
+--
+-- DSS QUIRKS, REPRODUCED ON PURPOSE (the live charts behave this way):
+--   * "Households visited" cards and the R&D households charts count
+--     REGISTERED households (household index), not household tasks.
+--   * The population and nets CARDS sum every household task (no isDelivered
+--     filter); the coverage-% cards and the R&D charts use delivered tasks only.
+--   * The population HEATMAP (provincial), the district population charts, the
+--     uncovered-population chart and the district actual-vs-planned population
+--     line estimate people as nets x 1.8, not member_count.
+--   * The provincial actual-vs-planned POPULATION line filters
+--     deliveredTo = INDIVIDUAL, which is always empty in an ITN campaign. D21
+--     uses the district variant (nets x 1.8) instead.
+--   * Date ranges: tasks use event_date (task_dates); registrations use
+--     registration_date (household.auditDetails.createdTime); complaints use
+--     event_date (task_dates), where DSS uses lastModifiedTime -- small drift.
+--   * DSS "users created" is value_count(userId) (staff rows); here it is
+--     uniqExact(user_name), which does not double-count a user on two projects.
+-- Parameters: {campaign_number:String}, {province:String}, {district:String},
+-- {from_date:Date}, {to_date:Date}. Ratios are left to the dashboard.
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- NATIONAL BOARD
+-- ----------------------------------------------------------------------------
+
+-- D1  nationalHouseholdsRegistered / nationalPopulationRegistered
+--     (+ numerators of nationalHousehold/PopulationRegisteredCoverage)
+SELECT uniqExact(household_id) AS households_registered,
+       sum(member_count)       AS population_registered
+FROM dm_household_registry
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code != ''
+  AND registration_date BETWEEN {from_date:Date} AND {to_date:Date};
+
+-- D2  nationalHouseholdTarget / nationalPopulationTarget / nationalITNTarget
+--     (+ denominators of every national coverage %): targets at state level.
+SELECT target_type,
+       sum(target_population) AS target
+FROM dm_targets_base
+WHERE campaign_number = {campaign_number:String}
+  AND node_level      = 2
+  AND target_type IN ('HOUSEHOLD', 'INDIVIDUAL', 'PRODUCT')
+GROUP BY target_type;
+
+-- D3  nationalPopulationCoveredITNs (+ nationalPopulationCoverageDistribution numerator)
+SELECT sum(member_count_sum) AS population_covered
+FROM dm_itn_household_deliveries
+WHERE campaign_number = {campaign_number:String}
+  AND is_delivered
+  AND level_two_code != ''
+  AND event_date BETWEEN {from_date:Date} AND {to_date:Date};
+
+-- D4  nationalUsersCreated / nationalUsersSynced / nationalUsersSyncedPercent (all roles)
+SELECT uniqExactIf(user_name, src = 'CREATED') AS users_created,
+       uniqExactIf(user_name, src = 'SYNCED')  AS users_synced
+FROM dm_user_sync
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code != '';
+
+-- D5  populationCoverageHeatMapNational / householdCoverageHeatMapNational, one row
+--     per state; drills (...ProvinceBednetsICCDNational) = same at lga.
+--     households_covered = delivered household task rows (DSS value_count(householdId)).
+SELECT state,
+       actual.population_covered, target.population_target,
+       actual.households_covered, target.household_target
+FROM
+(
+    SELECT level_two_code         AS state,
+           sum(member_count_sum)  AS population_covered,
+           sum(task_rows)         AS households_covered
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND is_delivered
+    GROUP BY state
+) AS actual
+FULL OUTER JOIN
+(
+    SELECT level_two_code AS state,
+           sumIf(target_population, target_type = 'INDIVIDUAL') AS population_target,
+           sumIf(target_population, target_type = 'HOUSEHOLD')  AS household_target
+    FROM dm_targets_base
+    WHERE campaign_number = {campaign_number:String}
+      AND node_level      = 2
+    GROUP BY state
+) AS target USING (state)
+ORDER BY state;
+
+-- D6  nationalComplaintsByStatus = KPI 41 without the province filter, grouped by
+--     application_status; nationalComplaintsByType = KPI 42.
+
+-- D7  nationalSummaryByState
+SELECT state,
+       reg.households_registered, reg.people_in_registered,
+       tgt.household_target, tgt.itn_target, tgt.start_date, tgt.end_date,
+       dlv.households_redeemed, dlv.itns_distributed, dlv.people_in_redeemed,
+       dps.total_dps, dps.active_dps
+FROM
+(
+    SELECT level_two_code AS state,
+           uniqExact(household_id) AS households_registered,
+           sum(member_count)       AS people_in_registered
+    FROM dm_household_registry
+    WHERE campaign_number = {campaign_number:String}
+    GROUP BY state
+) AS reg
+FULL OUTER JOIN
+(
+    SELECT level_two_code AS state,
+           sumIf(target_population, target_type = 'HOUSEHOLD') AS household_target,
+           sumIf(target_population, target_type = 'PRODUCT')   AS itn_target,
+           minIf(start_date, target_type = 'HOUSEHOLD')        AS start_date,
+           maxIf(end_date,   target_type = 'HOUSEHOLD')        AS end_date
+    FROM dm_targets_base
+    WHERE campaign_number = {campaign_number:String}
+      AND node_level      = 2
+    GROUP BY state
+) AS tgt USING (state)
+FULL OUTER JOIN
+(
+    SELECT level_two_code AS state,
+           sum(task_rows)        AS households_redeemed,
+           sum(quantity_sum)     AS itns_distributed,
+           sum(member_count_sum) AS people_in_redeemed
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND is_delivered
+    GROUP BY state
+) AS dlv USING (state)
+FULL OUTER JOIN
+(
+    SELECT level_two_code AS state,
+           uniqExactIf(user_name, src = 'CREATED') AS total_dps,
+           uniqExactIf(user_name, src = 'SYNCED')  AS active_dps
+    FROM dm_user_sync
+    WHERE campaign_number = {campaign_number:String}
+      AND role = 'DISTRIBUTOR'
+    GROUP BY state
+) AS dps USING (state)
+ORDER BY state;
+
+-- D8  householdPointMap: household task points (DSS clusters geotile cells
+--     client-side; the Superset deck.gl layer does the same).
+SELECT task_latitude, task_longitude, member_count, user_name, received_nets
+FROM dm_household_task_locations
+WHERE campaign_number = {campaign_number:String}
+  AND event_date BETWEEN {from_date:Date} AND {to_date:Date};
+
+-- ----------------------------------------------------------------------------
+-- PROVINCIAL / DISTRICT BOARD -- OVERVIEW
+-- ----------------------------------------------------------------------------
+
+-- D9  householdVisitsWithinDateRange / totalVisits / householdVisitsTarget /
+--     totalHouseholdCoverage. Visits = registered households (see quirks).
+--     Coverage % = households that RECEIVED nets / household target (bo and
+--     Gabon); ko instead divides households_visited_total by the target.
+SELECT
+    (SELECT uniqExactIf(household_id, event_date BETWEEN {from_date:Date} AND {to_date:Date})
+     FROM dm_household_registry
+     WHERE campaign_number = {campaign_number:String}
+       AND level_two_code  = {province:String})             AS households_visited_in_range,
+    (SELECT uniqExact(household_id)
+     FROM dm_household_registry
+     WHERE campaign_number = {campaign_number:String}
+       AND level_two_code  = {province:String})             AS households_visited_total,
+    (SELECT uniqExactMerge(households_uniq)
+     FROM dm_itn_household_deliveries
+     WHERE campaign_number = {campaign_number:String}
+       AND level_two_code  = {province:String}
+       AND is_delivered)                                    AS households_received_nets,   -- coverage-% numerator
+    (SELECT sum(target_population)
+     FROM dm_targets_base
+     WHERE campaign_number = {campaign_number:String}
+       AND target_type     = 'HOUSEHOLD'
+       AND node_level      = 2
+       AND level_two_code  = {province:String})             AS household_target;
+
+-- D10 overviewPopulationCovered / overviewTotalPopulationCovered /
+--     overviewPopulationTargeted / overviewPopulationCoverageAchieved
+-- D11 distributionsByRange / totalDistributionsTillToday / bednetsTarget /
+--     bednetsDistributionCoverage
+SELECT
+    sumIf(member_count_sum, event_date BETWEEN {from_date:Date} AND {to_date:Date}) AS population_covered_in_range,
+    sum(member_count_sum)                                                          AS population_covered_total,
+    sumIf(member_count_sum, is_delivered)                                          AS population_covered_delivered,   -- coverage-% numerator
+    sumIf(quantity_sum, event_date BETWEEN {from_date:Date} AND {to_date:Date})    AS nets_in_range,
+    sum(quantity_sum)                                                              AS nets_total,
+    sumIf(quantity_sum, is_delivered)                                              AS nets_delivered                  -- coverage-% numerator
+FROM dm_itn_household_deliveries
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String};
+--     Targets: D2 with level_two_code = {province:String} (INDIVIDUAL, PRODUCT).
+
+-- D12 totalExcessStock / totalLossStock / excessStockPercentage / lossStockPercentage
+--     (supersedes KPI 31). Denominator = nets_total from D11.
+SELECT sumIf(quantity_sum, stock_entry_type = 'EXCESS') AS excess_stock,
+       sumIf(quantity_sum, stock_entry_type = 'LESS')   AS loss_stock
+FROM dm_stock_transactions
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String};
+
+-- D13 totalComplaintsRegistered (donut by status) = KPI 41 grouped by
+--     application_status; drill complaintsByTypeDrilldown = KPI 42.
+
+-- D14 householdsCoverageBarchartByDistrict (drills ByAP / ByLocality / ByVillage
+--     = one level down each): household task rows vs household target, by lga.
+SELECT district,
+       actual.household_tasks, target.household_target
+FROM
+(
+    SELECT level_three_code AS district,
+           sum(task_rows)   AS household_tasks
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+      AND event_date BETWEEN {from_date:Date} AND {to_date:Date}
+    GROUP BY district
+) AS actual
+FULL OUTER JOIN
+(
+    SELECT level_three_code AS district,
+           sum(target_population) AS household_target
+    FROM dm_targets_base
+    WHERE campaign_number = {campaign_number:String}
+      AND target_type     = 'HOUSEHOLD'
+      AND node_level      = 3
+      AND level_two_code  = {province:String}
+    GROUP BY district
+) AS target USING (district)
+ORDER BY district;
+
+-- D15 daysInventoryStockLasts (+ warehouseDistributionLatLongTableDaysStockLasts...)
+--     = KPI 28: (received - dispatched) / target_per_day (PRODUCT, node_level 3).
+
+-- ----------------------------------------------------------------------------
+-- REGISTRATION & DELIVERY
+-- ----------------------------------------------------------------------------
+
+-- D16 userSyncSummaryProvince: the six roles, by state; the national-supervisor
+--     count is added to the total (DSS AdditiveComputedField).
+SELECT level_two_code AS state,
+       uniqExactIf(user_name, src = 'CREATED') AS users_created,
+       uniqExactIf(user_name, src = 'SYNCED')  AS users_synced
+FROM dm_user_sync
+WHERE campaign_number = {campaign_number:String}
+  AND role IN ('DISTRIBUTOR', 'WAREHOUSE_MANAGER', 'LOCAL_MONITOR',
+               'NATIONAL_SUPERVISOR', 'PROVINCIAL_SUPERVISOR', 'DISTRICT_SUPERVISOR')
+GROUP BY state
+ORDER BY state;
+--     District board (userSyncSummaryDistrict): all roles, by lga = KPI 37.
+
+-- D17 rdHouseholdsCoveredChart (+ ...Percent): registered households by lga vs
+--     household target (node_level 3).
+-- D18 rdPopulationChart (+ ...Percent): people in delivered households by lga vs
+--     population target. District-board variants use nets x 1.8.
+-- D19 rdBednetsDistributedChart (+ ...Percent): nets delivered by lga vs net target.
+-- D20 householdsCoverageHeatMap / populationCoverageHeatMap / bednetsCoverageHeatMap
+--     (provincial): same three pairs; the population heatmap uses nets x 1.8.
+SELECT district,
+       reg.households_registered,
+       dlv.population_covered, dlv.population_estimated_from_nets, dlv.nets_delivered,
+       tgt.household_target, tgt.population_target, tgt.net_target
+FROM
+(
+    SELECT level_three_code AS district,
+           uniqExact(household_id) AS households_registered
+    FROM dm_household_registry
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+    GROUP BY district
+) AS reg
+FULL OUTER JOIN
+(
+    SELECT level_three_code AS district,
+           sum(member_count_sum)    AS population_covered,
+           sum(quantity_sum) * 1.8  AS population_estimated_from_nets,
+           sum(quantity_sum)        AS nets_delivered
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+      AND is_delivered
+    GROUP BY district
+) AS dlv USING (district)
+FULL OUTER JOIN
+(
+    SELECT level_three_code AS district,
+           sumIf(target_population, target_type = 'HOUSEHOLD')  AS household_target,
+           sumIf(target_population, target_type = 'INDIVIDUAL') AS population_target,
+           sumIf(target_population, target_type = 'PRODUCT')    AS net_target
+    FROM dm_targets_base
+    WHERE campaign_number = {campaign_number:String}
+      AND node_level      = 3
+      AND level_two_code  = {province:String}
+    GROUP BY district
+) AS tgt USING (district)
+ORDER BY district;
+
+-- D21 actualVsPlannedHousehold / Population / Bednets line graphs (cumulative).
+--     Actual per day; planned = target_per_day per day from start_date, capped at
+--     the overall target -- the dashboard accumulates both series.
+SELECT day,
+       sumIf(n, series = 'households') AS households_registered,
+       sumIf(n, series = 'nets')       AS nets_delivered,
+       sumIf(n, series = 'nets') * 1.8 AS population_estimated_from_nets
+FROM
+(
+    SELECT registration_date AS day, 'households' AS series, toInt64(count()) AS n
+    FROM dm_household_registry
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+    GROUP BY day
+    UNION ALL
+    SELECT event_date, 'nets', sum(quantity_sum)
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+      AND is_delivered
+    GROUP BY event_date
+)
+GROUP BY day
+ORDER BY day;
+
+SELECT target_type, start_date, end_date,
+       sum(target_per_day)    AS target_per_day,
+       sum(target_population) AS overall_target
+FROM dm_targets_base
+WHERE campaign_number = {campaign_number:String}
+  AND node_level      = 2
+  AND level_two_code  = {province:String}
+  AND target_type IN ('HOUSEHOLD', 'INDIVIDUAL', 'PRODUCT')
+GROUP BY target_type, start_date, end_date;
+
+-- D22 rdUncoveredPopulation (drills down a level each): population target -
+--     nets x 1.8, by lga. Both inputs are in D20.
+
+-- D23 summaryByDistrict (drills summaryByAdministrativeProvince / ByLocality =
+--     one level down). bo / Gabon: population registered from the registry,
+--     population covered = people in delivered households. (ko instead shows
+--     sum(member_count) over ALL household tasks as "population registered"
+--     and has no population-covered column.)
+SELECT district,
+       reg.households_registered, reg.population_registered,
+       dlv.households_covered, dlv.population_covered, dlv.itns_distributed, dlv.households_closed,
+       tgt.household_target, tgt.population_target, tgt.itn_target
+FROM
+(
+    SELECT level_three_code AS district,
+           uniqExact(household_id) AS households_registered,
+           sum(member_count)       AS population_registered
+    FROM dm_household_registry
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+      AND event_date BETWEEN {from_date:Date} AND {to_date:Date}
+    GROUP BY district
+) AS reg
+FULL OUTER JOIN
+(
+    SELECT level_three_code AS district,
+           sumIf(task_rows, is_delivered)                               AS households_covered,
+           sumIf(member_count_sum, is_delivered)                        AS population_covered,
+           sumIf(quantity_sum, is_delivered)                            AS itns_distributed,
+           sumIf(task_rows, administration_status = 'CLOSED_HOUSEHOLD') AS households_closed
+    FROM dm_itn_household_deliveries
+    WHERE campaign_number = {campaign_number:String}
+      AND level_two_code  = {province:String}
+      AND event_date BETWEEN {from_date:Date} AND {to_date:Date}
+    GROUP BY district
+) AS dlv USING (district)
+FULL OUTER JOIN
+(
+    SELECT level_three_code AS district,
+           sumIf(target_population, target_type = 'HOUSEHOLD')  AS household_target,
+           sumIf(target_population, target_type = 'INDIVIDUAL') AS population_target,
+           sumIf(target_population, target_type = 'PRODUCT')    AS itn_target
+    FROM dm_targets_base
+    WHERE campaign_number = {campaign_number:String}
+      AND node_level      = 3
+      AND level_two_code  = {province:String}
+    GROUP BY district
+) AS tgt USING (district)
+ORDER BY district;
+
+-- D24 summaryByDistrictDay (+ summaryByAdministrativeProvinceDay): per day,
+--     against the summed daily targets of the lgas in the province.
+SELECT event_date,
+       sum(task_rows)                                               AS households_visited,
+       sumIf(member_count_sum, is_delivered)                        AS population_covered,
+       sumIf(quantity_sum, is_delivered)                            AS itns_distributed,
+       sumIf(task_rows, administration_status = 'CLOSED_HOUSEHOLD') AS households_closed
+FROM dm_itn_household_deliveries
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+GROUP BY event_date
+ORDER BY event_date;
+
+SELECT target_type, sum(target_per_day) AS daily_target
+FROM dm_targets_base
+WHERE campaign_number = {campaign_number:String}
+  AND node_level      = 3
+  AND level_two_code  = {province:String}
+  AND target_type IN ('HOUSEHOLD', 'INDIVIDUAL', 'PRODUCT')
+GROUP BY target_type;
+
+-- D25 householdsRegisteredMap / householdsRedeemedITNSMap (+ ...District):
+--     KPI 47 with registration_date in range, and KPI 48 with event_date in range.
+
+-- ----------------------------------------------------------------------------
+-- COMPLAINTS
+-- ----------------------------------------------------------------------------
+-- D26 complaintsByDistrictTotal (drill ByAP)          = KPI 43 (complaints column)
+-- D27 totalComplaintsRegisteredByType                 = KPI 42
+-- D28 complaintsByStatusBreakdownProvincial           = KPI 41 grouped by level_two_code
+-- D29 complaintsByTypeBreakdownProvincial: by state x service_code
+SELECT level_two_code AS state,
+       service_code,
+       sum(complaint_count) AS complaints
+FROM dm_complaints_base
+WHERE campaign_number     = {campaign_number:String}
+  AND application_status != ''
+GROUP BY state, service_code
+ORDER BY state, service_code;
+-- D30 ComplaintsShareByDistrict (drills ByAP / ByLocality) = KPI 43
+-- D31 averageResolutionTimeProvince (RESOLVED + REJECTED) = KPI 45
+-- D32 complaintsByStatusSummaryProvince / ...District / ...AP = KPI 41 at that level;
+--     complaintsByStatusSummaryDay = KPI 44
+-- D33 openComplaintsSummaryByDistrict (drills ByAP / ByLocality) = KPI 46.
+--     Same five buckets; the mart ages from filing, DSS from lastModifiedTime
+--     (equal for complaints nobody has touched).
+
+-- ----------------------------------------------------------------------------
+-- INVENTORY
+-- ----------------------------------------------------------------------------
+
+-- D34 warehouseManagerUserSync, by state
+SELECT level_two_code AS state,
+       uniqExactIf(user_name, src = 'CREATED') AS warehouse_managers,
+       uniqExactIf(user_name, src = 'SYNCED')  AS warehouse_managers_synced
+FROM dm_user_sync
+WHERE campaign_number = {campaign_number:String}
+  AND role = 'WAREHOUSE_MANAGER'
+GROUP BY state
+ORDER BY state;
+
+-- D35 inventoryStockUsedProvince: nets delivered by lga = D20 nets_delivered.
+
+-- D36 inventoryStockInHandProvince (+ warehouseDistributionLatLongTableStockStatus...,
+--     warehouseDistributionLatLongTableAvlRcvdDisp...): available = received -
+--     dispatched; required = net target - nets delivered. Stock side:
+SELECT level_three_code AS district,
+       sumIf(quantity_sum, event_type = 'RECEIVED')   AS stock_received,
+       sumIf(quantity_sum, event_type = 'DISPATCHED') AS stock_dispatched
+FROM dm_stock_transactions
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+GROUP BY district
+ORDER BY district;
+--     Same by facility (...AvlRcvdDispFacilities): GROUP BY facility_name.
+--     Target and delivered sides: D20 (net_target, nets_delivered).
+
+-- D37 warehouseDistributionLatLongPoints = KPI 34;
+--     warehouseDistributionLatLongTableWarNum = KPI 30.
+
+-- D38 InventorySummaryByDistrict (district board; drill ByAp = one level down):
+--     bo / Gabon definition -- incoming = RECEIVED, outgoing = DISPATCHED,
+--     stock = incoming - outgoing, plus excess / loss; net target from D20.
+SELECT level_three_code AS district,
+       sumIf(quantity_sum, event_type = 'RECEIVED')     AS incoming,
+       sumIf(quantity_sum, event_type = 'DISPATCHED')   AS outgoing,
+       sumIf(quantity_sum, stock_entry_type = 'EXCESS') AS excess,
+       sumIf(quantity_sum, stock_entry_type = 'LESS')   AS loss
+FROM dm_stock_transactions
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+GROUP BY district
+ORDER BY district;
+--     InventorySummaryByWarehouse: the same columns GROUP BY facility_name.
+--     ko variant (newer stock model, read from ko-stock-index-updated-v1):
+--       incoming = DISPATCHED AND stock_status = 'ACCEPTED' into the level's
+--       facility type, outgoing = stock_entry_type 'ISSUED', returned =
+--       'RETURNED' + 'ACCEPTED', stock = incoming - outgoing + returned; and
+--       ByWarehouse is per user_name over facility_type = 'STAFF' rows.
+
+-- D39 InventorySummaryByState -> ByLga -> ByDh -> ByMdt: received / issued /
+--     returned along the supply chain. Every hop is a DISPATCHED transaction,
+--     stockEntryType ISSUED (down the chain) or RETURNED (up), between two
+--     facility TIERS. Tier names are campaign configuration -- pass them in:
+--                       {upstream}          {tier}              {downstream}
+--       bo / Gabon State  Central Facility    Warehouse           LGA Facility
+--                  LGA    Warehouse           LGA Facility        Distribution Hub
+--                  DH     LGA Facility        Distribution Hub    STAFF
+--                  MDT    Distribution Hub    STAFF               (none)
+--       ko         State  Central Facility    State Facility      LGA Facility
+--                  LGA    State Facility      LGA Facility        Health Facility
+--                  DH     LGA Facility        Health Facility     STAFF
+--     The row label is the tier facility. DSS shows boundary names at State /
+--     LGA (and strips ' Warehouse' / ' DH' suffixes); group by level_two_code /
+--     level_three_code instead if you prefer that. bo's State row also pins
+--     facility names National_WH -> STATE_WH on the received leg.
+SELECT multiIf(facility_type = {tier:String}, facility_name,
+               transacting_facility_name)                                         AS tier_facility,
+       sumIf(quantity_sum, facility_type = {upstream:String}
+                           AND transacting_facility_type = {tier:String}
+                           AND stock_entry_type = 'ISSUED'
+                           AND stock_status = 'ACCEPTED')                          AS stock_received,
+       sumIf(quantity_sum, facility_type = {tier:String}
+                           AND transacting_facility_type = {downstream:String}
+                           AND stock_entry_type = 'ISSUED'
+                           AND stock_status IN ('ACCEPTED', 'IN_TRANSIT'))         AS stock_issued,
+       sumIf(quantity_sum, facility_type = {downstream:String}
+                           AND transacting_facility_type = {tier:String}
+                           AND stock_entry_type = 'RETURNED'
+                           AND stock_status = 'ACCEPTED')                          AS stock_returned,
+       sumIf(quantity_sum, facility_type = {tier:String}
+                           AND transacting_facility_type = {upstream:String}
+                           AND stock_entry_type = 'RETURNED'
+                           AND stock_status = 'ACCEPTED')                          AS stock_returned_upstream
+FROM dm_stock_transactions
+WHERE campaign_number = {campaign_number:String}
+  AND event_type      = 'DISPATCHED'
+  AND {tier:String} IN (facility_type, transacting_facility_type)
+GROUP BY tier_facility
+ORDER BY tier_facility;
+--     Balance = received - issued + returned (DH also shows returned_upstream).
+--     MDT: tier = 'STAFF', upstream = the DH type; received = issued to the
+--     user, returned = returned by the user; balance = received - returned.
+
+-- D40 excessLossStockState (drills Lga / Ward / Dh): D12 grouped by
+--     level_two_code, level_three_code, level_four_code; the Dh drill is
+--     facility_type = 'Distribution Hub' (ko: 'Health Facility') grouped by
+--     facility_name.
+
+-- D48 complaintsListBednetsICCD / openComplaintsListBednetsICCD (bo / Gabon;
+--     not in ko). One row per complaint, read from silver -- a list cannot come
+--     from a summary mart. CONTAINS PERSONAL DATA (complainant phone number,
+--     supervisor contact): restrict the Superset chart to supervisor roles.
+--     The open list is the same query with application_status = 'PENDING_ASSIGNMENT'.
+SELECT service_request_id                                       AS complaint_id,
+       fromUnixTimestamp64Milli(created_time)                   AS created_time,
+       application_status                                       AS complaint_status,
+       service_code                                             AS complaint_type,
+       level_one_code                                           AS administrative_area,
+       complainant_mobile_number                                AS complainant_phone_number,
+       extract(service_additional_detail,
+               'supervisorContactNumber"?\\s*[:=]\\s*"?([^",}]+)') AS supervisor_contact_number,
+       description                                              AS details
+FROM pgr_complaints_entity FINAL
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+ORDER BY created_time DESC;
+
+-- ----------------------------------------------------------------------------
+-- TEAM PERFORMANCE
+-- ----------------------------------------------------------------------------
+-- D41 userSyncSummaryProvinceICCD: D16 with role = 'DISTRIBUTOR' only.
+-- D42 userSyncRateByDistrict (all roles, by lga)            = KPI 37.
+
+-- D43 numberOfSuccessfulRegistrationsCDD / summaryReportByLGACDD: registrations by lga
+SELECT level_three_code AS district,
+       uniqExact(household_id) AS households_registered
+FROM dm_household_registry
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+  AND registration_date BETWEEN {from_date:Date} AND {to_date:Date}
+GROUP BY district
+ORDER BY district;
+
+-- D44 cddTeamPerformance: registrations per CDD
+SELECT user_name,
+       any(name_of_user)        AS cdd_name,
+       uniqExact(household_id)  AS households_registered
+FROM dm_household_registry
+WHERE campaign_number = {campaign_number:String}
+  AND level_two_code  = {province:String}
+  AND registration_date BETWEEN {from_date:Date} AND {to_date:Date}
+GROUP BY user_name
+ORDER BY households_registered DESC;
+
+-- D45 deliveryPerformanceByMdt (district board): per user. The per-MDT household
+--     and population TARGETS are not available -- DSS reads them from
+--     project-index rows carrying a userName, which project_entity does not have.
+--     The two delivery comments are the literals in the live ko config.
+SELECT user_name,
+       sumIf(task_rows, is_delivered)                                   AS households_delivered,
+       sumIf(quantity_sum, is_delivered)                                AS nets_delivered,
+       sumIf(member_count_sum, is_delivered)                            AS population_covered,
+       sumIf(task_rows, administration_status = 'CLOSED_HOUSEHOLD')     AS households_closed,
+       sumIf(task_rows, delivery_comments = 'Insuficiência de redes')   AS households_rejected,
+       sumIf(task_rows, delivery_comments = 'Orientação nacional')      AS households_relocated
+FROM dm_itn_household_deliveries
+WHERE campaign_number  = {campaign_number:String}
+  AND level_three_code = {district:String}
+GROUP BY user_name
+ORDER BY user_name;
+
+-- ----------------------------------------------------------------------------
+-- USER ACTIVITY
+-- ----------------------------------------------------------------------------
+
+-- D46 overallUsersMetrics: users created, active in the last 3 hours, inactive
+--     (= created - active), and records synced. Records = KPI 40 (task, stock,
+--     complaint); ko also adds referral records, bo / gabon do not:
+SELECT
+    (SELECT uniqExactIf(user_name, src = 'CREATED') FROM dm_user_sync
+     WHERE campaign_number = {campaign_number:String})                      AS users_created,
+    (SELECT uniqExact(user_name) FROM dm_cdd_sync_hourly
+     WHERE campaign_number = {campaign_number:String}
+       AND synced_hour >= toStartOfHour(now() - INTERVAL 3 HOUR))           AS users_active_last_3h,
+    (SELECT sum(hf_referral_records) FROM dm_referral_summary
+     WHERE campaign_number = {campaign_number:String})                      AS referral_records;
+
+-- D47 usersSummaryTable: one row per staff user with role, area, last sync,
+--     records, and records in the last 3 hours.
+SELECT staff.user_name, staff.name_of_user, staff.role, staff.state, staff.lga,
+       sync.last_synced_hour, sync.records_total, sync.records_last_3h
+FROM
+(
+    SELECT user_name,
+           any(name_of_user)     AS name_of_user,
+           any(role)             AS role,
+           any(level_two_code)   AS state,
+           any(level_three_code) AS lga
+    FROM dm_user_sync
+    WHERE campaign_number = {campaign_number:String}
+      AND src = 'CREATED'
+    GROUP BY user_name
+) AS staff
+LEFT JOIN
+(
+    SELECT user_name,
+           max(synced_hour)                                                       AS last_synced_hour,
+           sum(records)                                                           AS records_total,
+           sumIf(records, synced_hour >= toStartOfHour(now() - INTERVAL 3 HOUR))  AS records_last_3h
+    FROM dm_cdd_sync_hourly
+    WHERE campaign_number = {campaign_number:String}
+    GROUP BY user_name
+) AS sync USING (user_name)
+ORDER BY sync.last_synced_hour DESC;
+
+-- ----------------------------------------------------------------------------
+-- NOT BUILT, AND WHY -- broken or empty in the live ko DSS itself; do not chase
+-- them when reconciling numbers.
+--   No ChartApiConfig entry (blank tiles in DSS):
+--     summaryByStockReceived / summaryByStockIssued / summaryByStockReturned
+--     (district Inventory), stockPositionByDistrictBednetsICCD (custom report),
+--     teamPerformanceSummary (Kibana screen).
+--   Invalid JSON in its target query (the chart errors in DSS):
+--     rdBednetsDistributedChartApPercentBednetsICCD -- built anyway as D19 one
+--     level down (nets vs PRODUCT target).
+--   Complaint drills at AP / Locality / Village level (present in bo and
+--     gabon, missing from ko): the D26-D33 queries one level down.
+--   ko-specific: two district charts hardcode productVariant
+--     'PVAR-2026-02-06-000662'; use the campaign's own product instead.
+--   ITN has no cycles: the generic `cycle` request filter is not modelled.
+--   Coverage-card trend arrows ("x% than last period", 5 cards) are a dashboard
+--   period comparison, not a query.
+-- ----------------------------------------------------------------------------

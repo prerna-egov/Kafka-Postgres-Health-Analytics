@@ -170,32 +170,79 @@ GROUP BY
 -- just the oversized ones.
 --
 -- user_name / name_of_user and latitude / longitude serve the ITN campaign
--- registrar table and registered map.
+-- registrar table and registered map. cycle_index is the household's
+-- cycleIndex campaign field (household_campaign_field, joined on the client
+-- version), for the Kibana Phase filter; '1' / '01' -> 1, 0 = none. A
+-- household with no cycleIndex of its own takes its project's cycleIndex
+-- (project additional_details {"cycleIndex": ["01"]}), as Kibana does.
+--
+-- Sierra Leone ITN DSS (2026-12-07): the same campaign-field lookup also reads requiredBednets, caregiverConsent,
+-- childrenCount and pregnantWomenCount, and location_accuracy comes from the household address. cycle_index is
+-- computed exactly as before; households without the new keys (Gabon) get 0 / '' in the new columns only.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_household_registry
 REFRESH EVERY 80 YEAR
 TO dm_household_registry
 AS
+WITH
+household_cycles AS (
+    SELECT id, last_modified_time,
+           toUInt8(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'cycleIndex')) AS cycle_index,
+           toInt32(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'requiredBednets'))    AS required_bednets,
+           upper(anyIf(if(value_type = 'bool', if(value_bool, 'TRUE', 'FALSE'), value_string), key = 'caregiverConsent'))   AS caregiver_consent,
+           toInt32(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'childrenCount'))      AS children_count,
+           toInt32(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'pregnantWomenCount')) AS pregnant_women_count
+    FROM household_campaign_field FINAL
+    WHERE key IN ('cycleIndex', 'requiredBednets', 'caregiverConsent', 'childrenCount', 'pregnantWomenCount')
+    GROUP BY id, last_modified_time
+),
+project_cycles AS (
+    SELECT project_id,
+           toUInt8OrZero(arrayElement(any(JSONExtract(additional_details, 'cycleIndex', 'Array(String)')), 1)) AS cycle_index
+    FROM project_entity FINAL
+    WHERE project_id != ''
+    GROUP BY project_id
+)
 SELECT
-    tenant_id,
-    campaign_number,
-    hierarchy_type,
-    level_one_code,
-    level_two_code,
-    level_three_code,
-    level_four_code,
-    level_five_code,
-    level_six_code,
-    level_seven_code,
-    level_eight_code,
-    level_nine_code,
-    id                AS household_id,
-    max(member_count) AS member_count,
-    max(task_dates)   AS event_date,
-    any(user_name)    AS user_name,
-    any(name_of_user) AS name_of_user,
-    any(geo_point_lat) AS latitude,
-    any(geo_point_lon) AS longitude
-FROM household_entity FINAL
+    hh.tenant_id         AS tenant_id,
+    hh.campaign_number   AS campaign_number,
+    hh.hierarchy_type    AS hierarchy_type,
+    hh.level_one_code    AS level_one_code,
+    hh.level_two_code    AS level_two_code,
+    hh.level_three_code  AS level_three_code,
+    hh.level_four_code   AS level_four_code,
+    hh.level_five_code   AS level_five_code,
+    hh.level_six_code    AS level_six_code,
+    hh.level_seven_code  AS level_seven_code,
+    hh.level_eight_code  AS level_eight_code,
+    hh.level_nine_code   AS level_nine_code,
+    hh.id                AS household_id,
+    max(hh.member_count) AS member_count,
+    max(hh.task_dates)   AS event_date,
+    toDate32(fromUnixTimestamp64Milli(minIf(hh.created_time, hh.created_time > 0))) AS registration_date,
+    any(hh.user_name)    AS user_name,
+    any(hh.name_of_user) AS name_of_user,
+    any(hh.role)         AS role,
+    any(hh.joined_role)  AS joined_role,
+    if(max(cycles.cycle_index) > 0, max(cycles.cycle_index), max(projects.cycle_index)) AS cycle_index,
+    any(hh.geo_point_lat) AS latitude,
+    any(hh.geo_point_lon) AS longitude,
+    -- requiredBednets is not in silver (the ES transformer adds it), so: one net per two household members,
+    -- rounded up (user, 2026-12-07: member_count / 2 for now, rule to be confirmed), a requiredBednets campaign
+    -- field, if one ever arrives, takes precedence.
+    toInt32(if(max(cycles.required_bednets) > 0, max(cycles.required_bednets),
+               ceil(max(hh.member_count) / 2)))  AS required_bednets,
+    any(cycles.caregiver_consent)              AS caregiver_consent,
+    toInt32(max(cycles.children_count))        AS children_count,
+    toInt32(max(cycles.pregnant_women_count))  AS pregnant_women_count,
+    any(hh.address_location_accuracy)          AS location_accuracy
+FROM household_entity AS hh FINAL
+LEFT JOIN household_cycles AS cycles
+    -- household campaign fields are versioned on the CLIENT time (the
+    -- household DAG's campaign_version_column), unlike tasks and stock
+    ON  cycles.id = hh.id
+    AND cycles.last_modified_time = hh.client_last_modified_time
+LEFT JOIN project_cycles AS projects
+    ON  projects.project_id = hh.project_id
 GROUP BY
     tenant_id, campaign_number, hierarchy_type,
     level_one_code, level_two_code, level_three_code, level_four_code,
@@ -405,7 +452,11 @@ SELECT
     avg(latitude)               AS task_latitude,
     avg(longitude)              AS task_longitude,
     toUInt8(max(is_delivered))  AS received_nets,
-    max(member_count)           AS member_count
+    max(member_count)           AS member_count,
+    max(task_dates)             AS event_date,
+    any(user_name)              AS user_name,
+    any(role)                   AS role,
+    any(joined_role)            AS joined_role
 FROM project_task_entity FINAL
 WHERE delivered_to = 'HOUSEHOLD'
   AND household_id != ''

@@ -555,3 +555,19 @@ ENGINE = MergeTree
 PARTITION BY toYYYYMM(event_time)
 ORDER BY (event_time, id)
 SETTINGS index_granularity = 8192;
+
+-- ############################################################################
+-- LOCALIZATION EVENTS RAW (public.message -> boundary_hierarchy_localization_dim)
+-- Source topic: hcm-central-localisation.public.message (Debezium). Read by the
+-- "boundary_hierarchy_localization" entry in raw_event_bronze_config.py.
+-- ############################################################################
+CREATE TABLE IF NOT EXISTS analytics.localization_events_raw
+(
+    event_time DateTime64(3) DEFAULT now64(3),
+    id         UUID          DEFAULT generateUUIDv4(),
+    raw        String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (event_time, id)
+SETTINGS index_granularity = 8192;

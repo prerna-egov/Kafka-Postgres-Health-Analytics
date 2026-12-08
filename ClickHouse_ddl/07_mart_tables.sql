@@ -1124,9 +1124,23 @@ CREATE TABLE IF NOT EXISTS dm_stock_transactions (
     transacting_facility_type   LowCardinality(String),
     event_type                  LowCardinality(String), -- stock.transaction_type: RECEIVED / DISPATCHED
     reason                      LowCardinality(String), -- stock.transaction_reason; '' is a real, common value
+    -- ITN DSS (Bednets-ICCD): additionalDetails.stockEntryType / .status and the
+    -- user who entered the transaction. stock_entry_type: ISSUED / RETURNED /
+    -- EXCESS / LESS ('' when absent); stock_status: ACCEPTED / IN_TRANSIT / ...
+    stock_entry_type            LowCardinality(String),
+    stock_status                LowCardinality(String),
+    -- Sierra Leone ITN DSS (2026-12-07): 1 when additionalFields carries originalIssueClientReferenceId, i.e. the record
+    -- answers an earlier issue (acknowledgement / return); its stock legs count only first issues (= 0). Always 0
+    -- for campaigns without the key (Gabon), so their grain is unchanged.
+    has_original_issue          UInt8   DEFAULT 0,
+    user_name                   LowCardinality(String),
+    role                        LowCardinality(String), -- Kibana: warehouse managers who entered stock
+    joined_role                 LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
+    task_dates                  Date32,                 -- silver task_dates (Kibana Data.taskDates): the record's day, for the Dates filter
 
     quantity_sum                Int64,                  -- sum(physical_count) -- NOT a "quantity" column; stock_entity has none
     transaction_count           UInt64,
+    actual_quantity_received    Int64   DEFAULT 0,      -- Sierra Leone (2026-12-07): sum of additionalFields actualQuantityReceived (DP receipts); 0 elsewhere
 
     INDEX idx_dm_stx_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1,
     INDEX idx_dm_stx_cat (facility_type, event_type, reason) TYPE set(0) GRANULARITY 1
@@ -1265,6 +1279,8 @@ CREATE TABLE IF NOT EXISTS analytics.dm_user_sync
     level_nine_code      LowCardinality(String),
 
     role                 LowCardinality(String),
+    joined_role          LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
+    task_dates           Date32,   -- SYNCED: the record's silver task_dates (Kibana user-sync Data.taskDates); CREATED: 1970-01-01
 
     src                  LowCardinality(String),   -- CREATED | SYNCED
 
@@ -1296,6 +1312,8 @@ CREATE TABLE IF NOT EXISTS analytics.dm_cdd_sync_hourly
     level_nine_code      LowCardinality(String),
 
     role                 LowCardinality(String),
+    joined_role          LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
+    task_dates           Date32,   -- the record's silver task_dates (Kibana Data.taskDates), for the Dates filter
     synced_hour          DateTime,
     user_name            String,
     records              UInt64
@@ -1407,10 +1425,21 @@ CREATE TABLE IF NOT EXISTS dm_household_registry (
     household_id                String,
     member_count                Int32,                  -- household_entity.member_count; viz 789 filters > 20
     event_date                  Date32,                 -- max(task_dates): last edit day
+    registration_date           Date32,                 -- day of min(created_time): DSS dates registrations by household.auditDetails.createdTime
     user_name                   LowCardinality(String), -- who registered the household
     name_of_user                LowCardinality(String),
+    role                        LowCardinality(String), -- Kibana: REGISTRAR vs DISTRIBUTOR_REGISTRAR (separate / together)
+    joined_role                 LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
+    cycle_index                 UInt8,                  -- Kibana "Phase" filter: cycleIndex ('1' / '01' -> 1); 0 = none
     latitude                    Float64,                -- household location; (0, 0) = none
     longitude                   Float64,
+    -- Sierra Leone ITN DSS (tenant si, 2026-12-07): household campaign fields + GPS accuracy. Campaigns without these
+    -- keys (Gabon) get the defaults, so their rows are unchanged.
+    required_bednets            Int32   DEFAULT 0,      -- "ITNs required" (REG-17 / DST-04): ceil(member_count / 2) for now (requiredBednets field if present)
+    caregiver_consent           LowCardinality(String) DEFAULT '', -- caregiverConsent, upper-cased TRUE / FALSE; '' = not asked
+    children_count              Int32   DEFAULT 0,      -- childrenCount
+    pregnant_women_count        Int32   DEFAULT 0,      -- pregnantWomenCount
+    location_accuracy           Float64 DEFAULT 0,      -- address location accuracy (m); DQ: invalid GPS when > 50
 
     INDEX idx_dm_hhr_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1
 )
@@ -1680,6 +1709,10 @@ CREATE TABLE IF NOT EXISTS dm_household_task_locations (
     task_longitude              Float64,
     received_nets               UInt8,                  -- 1 = a located task delivered nets
     member_count                Int32,                  -- for the point map's people total
+    event_date                  Date32,                 -- last task day; the DSS ITN maps are date-filtered
+    user_name                   LowCardinality(String), -- who recorded the task; the DSS point map shows it
+    role                        LowCardinality(String), -- Kibana maps: one layer per role
+    joined_role                 LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
 
     INDEX idx_dm_htl_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1
 )
@@ -1713,6 +1746,15 @@ CREATE TABLE IF NOT EXISTS dm_itn_household_deliveries (
     administration_status       LowCardinality(String), -- e.g. CLOSED_HOUSEHOLD
     is_delivered                Bool,
     product_name                String,
+    -- ITN DSS (Bednets-ICCD) delivery performance by MDT: per user, and the
+    -- not-delivered split by delivery comment.
+    user_name                   LowCardinality(String),
+    delivery_comments           LowCardinality(String),
+    -- Kibana: SPP / SFD split (DISTRIBUTOR_REGISTRAR = together, DISTRIBUTOR /
+    -- REGISTRAR = separate), team performance per user.
+    role                        LowCardinality(String),
+    joined_role                 LowCardinality(String) DEFAULT role, -- all the user's roles joined (silver joined_role); Gabon reads this
+    cycle_index                 UInt8,                  -- Kibana "Phase" filter: cycleIndex ('1' / '01' -> 1); 0 = none
 
     -- Distinct households (project_beneficiary_client_reference_id). Roll up
     -- with uniqExactMerge(); do not sum.
@@ -1720,9 +1762,90 @@ CREATE TABLE IF NOT EXISTS dm_itn_household_deliveries (
     task_rows                   UInt64,                 -- household tasks (visits)
     quantity_sum                Int64,                  -- nets: sum(quantity)
     member_count_sum            Int64,                  -- people: sum(member_count)
+    -- Kibana net-code cards: additionalDetails.codesScanned / .manualCodes
+    -- (project_task_campaign_field), summed per task row.
+    codes_scanned_sum           Int64,
+    manual_codes_sum            Int64,
 
     INDEX idx_dm_ihd_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1
 )
 ENGINE = MergeTree
 ORDER BY (tenant_id, campaign_number, event_date, administration_status, product_name)
+SETTINGS index_granularity = 8192;
+
+
+-- 32. dm_itn_net_codes
+-- Grain: one row per (tenant, campaign, boundary path, code source, net code).
+--
+-- Kibana ITN overview: unique and duplicated net codes. Each element of a
+-- household task's additionalDetails.codesScannedList / manualCodesList is one
+-- code; occurrences counts how often it was recorded. Unique codes = count of
+-- rows, duplicates = sum(occurrences) - count of rows. Kept at code grain
+-- because distinct counts do not add up across a daily rollup.
+CREATE TABLE IF NOT EXISTS dm_itn_net_codes (
+    tenant_id                   LowCardinality(String),
+    campaign_number             LowCardinality(String),
+    hierarchy_type              LowCardinality(String),
+
+    level_one_code                      LowCardinality(String),
+    level_two_code                      LowCardinality(String),
+    level_three_code                    LowCardinality(String),
+    level_four_code                     LowCardinality(String),
+    level_five_code                     LowCardinality(String),
+    level_six_code                      LowCardinality(String),
+    level_seven_code                    LowCardinality(String),
+    level_eight_code                    LowCardinality(String),
+    level_nine_code                     LowCardinality(String),
+
+    code_source                 LowCardinality(String), -- 'SCANNED' (codesScannedList) / 'MANUAL' (manualCodesList)
+    cycle_index                 UInt8,                  -- Kibana "Phase" filter: the task's cycleIndex; 0 = none
+    code                        String,
+    occurrences                 UInt64,
+
+    INDEX idx_dm_inc_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, campaign_number, code_source, code)
+SETTINGS index_granularity = 8192;
+
+
+-- 33. dm_stock_bales
+-- Grain: one row per (tenant, campaign, boundary path, facility, user).
+--
+-- Kibana ITN inventory "Bale Scanning Summary": bales expected vs bales scanned
+-- and entered by hand, from stock additionalDetails.balesQuantity /
+-- actualBaleScans / manualBaleScans (stock_campaign_field). Only stock
+-- transactions that carry at least one of the three keys.
+CREATE TABLE IF NOT EXISTS dm_stock_bales (
+    tenant_id                   LowCardinality(String),
+    campaign_number             LowCardinality(String),
+    hierarchy_type              LowCardinality(String),
+
+    level_one_code                      LowCardinality(String),
+    level_two_code                      LowCardinality(String),
+    level_three_code                    LowCardinality(String),
+    level_four_code                     LowCardinality(String),
+    level_five_code                     LowCardinality(String),
+    level_six_code                      LowCardinality(String),
+    level_seven_code                    LowCardinality(String),
+    level_eight_code                    LowCardinality(String),
+    level_nine_code                     LowCardinality(String),
+
+    facility_name               LowCardinality(String),
+    user_name                   LowCardinality(String),
+    bales_quantity              Int64,
+    actual_bale_scans           Int64,
+    manual_bale_scans           Int64,
+    transaction_count           UInt64,
+    -- Sierra Leone ITN DSS (2026-12-07) stores bales under other keys; Gabon's keys above are unchanged and these stay 0
+    -- for Gabon (it carries none of these keys, checked in silver).
+    actual_bales_received       Float64 DEFAULT 0,      -- sum of actualBalesReceived (fractional bales occur, e.g. 0.46)
+    bales_quantity_exact        Float64 DEFAULT 0,      -- sum of balesQuantity without rounding (bales_quantity rounds each record down; Sierra Leone sends 0.12 etc.)
+    bales_scanned_stock         Int64   DEFAULT 0,      -- count of baleScannedStock1, 2, ... (one barcode per key)
+    bale_scanned_stock_manual   Int64   DEFAULT 0,      -- count of baleScannedStockManual1, 2, ...
+
+    INDEX idx_dm_sb_geo (level_two_code, level_three_code, level_four_code, level_five_code, level_six_code) TYPE set(0) GRANULARITY 1
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, campaign_number, facility_name, user_name)
 SETTINGS index_granularity = 8192;
