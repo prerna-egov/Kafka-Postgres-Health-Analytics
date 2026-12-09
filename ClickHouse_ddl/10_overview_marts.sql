@@ -1248,7 +1248,9 @@ task_campaign_fields AS (
     SELECT
         id,
         last_modified_time,
-        arrayFilter(x -> x != '', arrayMap(x -> trimBoth(x), splitByChar(',', anyIf(value_string, key = 'scanner')))) AS scanner_codes,
+        -- trimmed like Java String.trim() (chars <= 0x20, incl. the GS1 separator 0x1D), as in Kibana
+        arrayFilter(x -> x != '', arrayMap(x -> replaceRegexpAll(x, '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                          splitByChar(',', anyIf(value_string, key = 'scanner')))) AS scanner_codes,
         toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'codesScanned'))
             + toInt64(length(arrayFilter(x -> NOT startsWith(x, '(manual)'), scanner_codes))) AS codes_scanned,
         toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'manualCodes'))
@@ -1335,19 +1337,40 @@ GROUP BY
 
 -- 5. mv_dm_itn_net_codes -> dm_itn_net_codes
 --
--- One row per net code per source: every element of codesScannedList /
--- manualCodesList on a household task version, counted. cycle_index is the
--- task's cycleIndex, for the Kibana Phase filter.
+-- One row per net code per source: every code on a household task version,
+-- counted. Two shapes are read:
+--   codesScannedList / manualCodesList  arrays of codes (UAT app)
+--   scanner                             one string of comma-separated codes, a
+--                                       typed code prefixed '(manual)' (Gabon
+--                                       production): 'a, (manual)b' = scanned a,
+--                                       manual b. Split as for Kibana's lists.
+-- cycle_index is the task's cycleIndex, for the Kibana Phase filter.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_itn_net_codes
 REFRESH EVERY 80 YEAR
 TO dm_itn_net_codes
 AS
 WITH
 code_lists AS (
-    SELECT id, last_modified_time, key, value_array
+    SELECT id, last_modified_time,
+           if(key = 'codesScannedList', 'SCANNED', 'MANUAL') AS code_source,
+           value_array AS code_list
     FROM project_task_campaign_field FINAL
     WHERE key IN ('codesScannedList', 'manualCodesList')
       AND value_type = 'array'
+    UNION ALL
+    SELECT id, last_modified_time, source.1 AS code_source, source.2 AS code_list
+    FROM (
+        SELECT id, last_modified_time,
+               -- trim like Java String.trim() in the Kibana transformer: every char <= 0x20, so the GS1
+               -- separator (0x1D) that starts a scanned GS1 code goes too
+               arrayFilter(x -> x != '', arrayMap(x -> replaceRegexpAll(x, '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                                 splitByChar(',', value_string))) AS codes
+        FROM project_task_campaign_field FINAL
+        WHERE key = 'scanner'
+    )
+    ARRAY JOIN [('SCANNED', arrayFilter(c -> NOT startsWith(c, '(manual)'), codes)),
+                ('MANUAL',  arrayMap(c -> replaceRegexpAll(substring(c, 9), '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                     arrayFilter(c -> startsWith(c, '(manual)'), codes)))] AS source
 ),
 task_cycles AS (
     SELECT id, last_modified_time,
@@ -1370,9 +1393,9 @@ task_code_lists AS (
         task.level_seven_code AS level_seven_code,
         task.level_eight_code AS level_eight_code,
         task.level_nine_code  AS level_nine_code,
-        if(codes.key = 'codesScannedList', 'SCANNED', 'MANUAL') AS code_source,
+        codes.code_source     AS code_source,
         cycles.cycle_index    AS cycle_index,
-        codes.value_array     AS code_list
+        codes.code_list       AS code_list
     FROM project_task_entity AS task FINAL
     INNER JOIN code_lists AS codes
         ON  codes.id = task.id
