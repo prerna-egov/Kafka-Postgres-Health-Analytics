@@ -160,7 +160,26 @@ SELECT
     application_status,
     task_dates AS event_date,
     toUInt64(count()) AS complaint_count
-FROM pgr_complaints_entity FINAL
+FROM (
+        -- Silver leaves the level codes empty when a complaint's boundary is a
+        -- region / district rather than a project village. Fill them from the
+        -- boundary code via project_entity (same chain Kibana's boundaryHierarchy
+        -- shows); complaints that already have levels keep their own.
+        SELECT c.* EXCEPT (level_one_code, level_two_code, level_three_code, level_four_code, level_five_code, level_six_code, level_seven_code, level_eight_code, level_nine_code),
+               if(c.level_one_code = '', b.b_one, c.level_one_code) AS level_one_code,
+               if(c.level_one_code = '', b.b_two, c.level_two_code) AS level_two_code,
+               if(c.level_one_code = '', b.b_three, c.level_three_code) AS level_three_code,
+               if(c.level_one_code = '', b.b_four, c.level_four_code) AS level_four_code,
+               if(c.level_one_code = '', b.b_five, c.level_five_code) AS level_five_code,
+               if(c.level_one_code = '', b.b_six, c.level_six_code) AS level_six_code,
+               if(c.level_one_code = '', b.b_seven, c.level_seven_code) AS level_seven_code,
+               if(c.level_one_code = '', b.b_eight, c.level_eight_code) AS level_eight_code,
+               if(c.level_one_code = '', b.b_nine, c.level_nine_code) AS level_nine_code
+        FROM pgr_complaints_entity AS c FINAL
+        LEFT JOIN (SELECT boundary_code, any(level_one_code) AS b_one, any(level_two_code) AS b_two, any(level_three_code) AS b_three, any(level_four_code) AS b_four, any(level_five_code) AS b_five, any(level_six_code) AS b_six, any(level_seven_code) AS b_seven, any(level_eight_code) AS b_eight, any(level_nine_code) AS b_nine
+                   FROM project_entity FINAL WHERE boundary_code != '' GROUP BY boundary_code) AS b
+            ON b.boundary_code = arrayElement(splitByChar('.', c.boundary_code), -1)  -- several boundaries are dot-joined: use the last (deepest), as Kibana
+     )
 WHERE application_status != ''
 GROUP BY
     tenant_id,
@@ -240,7 +259,26 @@ FROM
         level_nine_code,
         now() AS refreshed_at,
         toInt64(toUnixTimestamp(now())) * 1000 - created_time AS age_ms
-    FROM pgr_complaints_entity FINAL
+    FROM (
+        -- Silver leaves the level codes empty when a complaint's boundary is a
+        -- region / district rather than a project village. Fill them from the
+        -- boundary code via project_entity (same chain Kibana's boundaryHierarchy
+        -- shows); complaints that already have levels keep their own.
+        SELECT c.* EXCEPT (level_one_code, level_two_code, level_three_code, level_four_code, level_five_code, level_six_code, level_seven_code, level_eight_code, level_nine_code),
+               if(c.level_one_code = '', b.b_one, c.level_one_code) AS level_one_code,
+               if(c.level_one_code = '', b.b_two, c.level_two_code) AS level_two_code,
+               if(c.level_one_code = '', b.b_three, c.level_three_code) AS level_three_code,
+               if(c.level_one_code = '', b.b_four, c.level_four_code) AS level_four_code,
+               if(c.level_one_code = '', b.b_five, c.level_five_code) AS level_five_code,
+               if(c.level_one_code = '', b.b_six, c.level_six_code) AS level_six_code,
+               if(c.level_one_code = '', b.b_seven, c.level_seven_code) AS level_seven_code,
+               if(c.level_one_code = '', b.b_eight, c.level_eight_code) AS level_eight_code,
+               if(c.level_one_code = '', b.b_nine, c.level_nine_code) AS level_nine_code
+        FROM pgr_complaints_entity AS c FINAL
+        LEFT JOIN (SELECT boundary_code, any(level_one_code) AS b_one, any(level_two_code) AS b_two, any(level_three_code) AS b_three, any(level_four_code) AS b_four, any(level_five_code) AS b_five, any(level_six_code) AS b_six, any(level_seven_code) AS b_seven, any(level_eight_code) AS b_eight, any(level_nine_code) AS b_nine
+                   FROM project_entity FINAL WHERE boundary_code != '' GROUP BY boundary_code) AS b
+            ON b.boundary_code = arrayElement(splitByChar('.', c.boundary_code), -1)  -- several boundaries are dot-joined: use the last (deepest), as Kibana
+     )
     WHERE application_status = 'PENDING_ASSIGNMENT'
       AND created_time > 0
 )
@@ -301,7 +339,26 @@ SELECT
     task_dates AS event_date,
     toUInt64(count())                                  AS resolved_count,
     sum(last_modified_time - created_time)             AS resolved_duration_ms_sum
-FROM pgr_complaints_entity FINAL
+FROM (
+        -- Silver leaves the level codes empty when a complaint's boundary is a
+        -- region / district rather than a project village. Fill them from the
+        -- boundary code via project_entity (same chain Kibana's boundaryHierarchy
+        -- shows); complaints that already have levels keep their own.
+        SELECT c.* EXCEPT (level_one_code, level_two_code, level_three_code, level_four_code, level_five_code, level_six_code, level_seven_code, level_eight_code, level_nine_code),
+               if(c.level_one_code = '', b.b_one, c.level_one_code) AS level_one_code,
+               if(c.level_one_code = '', b.b_two, c.level_two_code) AS level_two_code,
+               if(c.level_one_code = '', b.b_three, c.level_three_code) AS level_three_code,
+               if(c.level_one_code = '', b.b_four, c.level_four_code) AS level_four_code,
+               if(c.level_one_code = '', b.b_five, c.level_five_code) AS level_five_code,
+               if(c.level_one_code = '', b.b_six, c.level_six_code) AS level_six_code,
+               if(c.level_one_code = '', b.b_seven, c.level_seven_code) AS level_seven_code,
+               if(c.level_one_code = '', b.b_eight, c.level_eight_code) AS level_eight_code,
+               if(c.level_one_code = '', b.b_nine, c.level_nine_code) AS level_nine_code
+        FROM pgr_complaints_entity AS c FINAL
+        LEFT JOIN (SELECT boundary_code, any(level_one_code) AS b_one, any(level_two_code) AS b_two, any(level_three_code) AS b_three, any(level_four_code) AS b_four, any(level_five_code) AS b_five, any(level_six_code) AS b_six, any(level_seven_code) AS b_seven, any(level_eight_code) AS b_eight, any(level_nine_code) AS b_nine
+                   FROM project_entity FINAL WHERE boundary_code != '' GROUP BY boundary_code) AS b
+            ON b.boundary_code = arrayElement(splitByChar('.', c.boundary_code), -1)  -- several boundaries are dot-joined: use the last (deepest), as Kibana
+     )
 WHERE application_status IN ('RESOLVED', 'REJECTED')
   AND created_time > 0
   AND last_modified_time > 0

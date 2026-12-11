@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS household_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                    String,
 
     -- Stored as Dates/Timestamps
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS household_member_entity (
     user_name                               LowCardinality(String),
     name_of_user                            LowCardinality(String),
     role                                    LowCardinality(String),
+    joined_role                             LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                            String,
     task_dates                              Date32,
     synced_date                             Date32,
@@ -256,6 +258,7 @@ CREATE TABLE IF NOT EXISTS project_beneficiary_entity (
     user_name                               LowCardinality(String),
     name_of_user                            LowCardinality(String),
     role                                    LowCardinality(String),
+    joined_role                             LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                            String,
     task_dates                              Date32,
     synced_date                             Date32,
@@ -346,6 +349,7 @@ CREATE TABLE IF NOT EXISTS pgr_complaints_entity (
     user_name                               LowCardinality(String),
     name_of_user                            LowCardinality(String),
     role                                    LowCardinality(String),
+    joined_role                             LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                            String,
     
     -- Flattened Boundary Hierarchy Fields
@@ -383,6 +387,7 @@ CREATE TABLE IF NOT EXISTS project_staff_entity (
     name_of_user                    LowCardinality(String),
     user_address                    String,
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     boundary_code                   LowCardinality(String),
     is_deleted                      Bool,
     created_by                      String,
@@ -430,6 +435,7 @@ CREATE TABLE IF NOT EXISTS stock_entity (
     user_name                         LowCardinality(String),
     name_of_user                      LowCardinality(String),
     role                              LowCardinality(String),
+    joined_role                       LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                      String,
     date_of_entry                     Int64,
 
@@ -518,6 +524,7 @@ CREATE TABLE IF NOT EXISTS service_task_entity (
     user_name                         LowCardinality(String),
     name_of_user                      LowCardinality(String),
     role                              LowCardinality(String),
+    joined_role                       LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                      String,
 
     -- Flattened Boundary Hierarchy Fields
@@ -600,6 +607,7 @@ CREATE TABLE IF NOT EXISTS stock_reconciliation_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                    String,
     synced_time_stamp               DateTime64(3, 'UTC'),
     synced_time                     Int64,
@@ -709,6 +717,7 @@ CREATE TABLE IF NOT EXISTS project_task_entity (
     user_name                               LowCardinality(String),
     name_of_user                            LowCardinality(String),
     role                                    LowCardinality(String),
+    joined_role                             LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                            String,
     latitude                                Float64,
     longitude                               Float64,
@@ -801,6 +810,7 @@ CREATE TABLE IF NOT EXISTS attendance_log_entity (
     user_name                               LowCardinality(String),
     name_of_user                            LowCardinality(String),
     role                                    LowCardinality(String),
+    joined_role                             LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     attendance_time                         String,
     register_service_code                   LowCardinality(String),
     register_name                           LowCardinality(String),
@@ -891,6 +901,7 @@ CREATE TABLE IF NOT EXISTS attendee_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     register_service_code           String,
     register_name                   String,
     register_number                 String,
@@ -938,6 +949,7 @@ CREATE TABLE IF NOT EXISTS attendance_staff_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     register_service_code           String,
     register_name                   String,
     register_number                 String,
@@ -1001,6 +1013,7 @@ CREATE TABLE IF NOT EXISTS bill_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     
     -- Flattened Boundary Hierarchy Fields
     level_one_code                      LowCardinality(String),
@@ -1058,6 +1071,7 @@ CREATE TABLE IF NOT EXISTS bill_detail_entity (
     user_name                       LowCardinality(String),
     name_of_user                    LowCardinality(String),
     role                            LowCardinality(String),
+    joined_role                     LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     
     -- Flattened Boundary Hierarchy Fields
     level_one_code                      LowCardinality(String),
@@ -1127,6 +1141,7 @@ CREATE TABLE IF NOT EXISTS side_effect_entity (
     user_name                                   LowCardinality(String),
     name_of_user                                LowCardinality(String),
     role                                        LowCardinality(String),
+    joined_role                                 LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                                String,
     task_dates                                  Date32,
     synced_date                                 Date32,
@@ -1172,6 +1187,7 @@ CREATE TABLE IF NOT EXISTS referral_entity (
     user_name                                   LowCardinality(String),
     name_of_user                                LowCardinality(String),
     role                                        LowCardinality(String),
+    joined_role                                 LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                                String,
     age                                         Int32,
     
@@ -1230,6 +1246,7 @@ CREATE TABLE IF NOT EXISTS hf_referral_entity (
     additional_fields                   String,
     user_name                           LowCardinality(String),
     role                                LowCardinality(String),
+    joined_role                         LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     user_address                        String,
     
     -- Flattened Boundary Hierarchy Fields
@@ -1287,6 +1304,7 @@ CREATE TABLE IF NOT EXISTS user_action_entity (
     user_name                           LowCardinality(String),
     name_of_user                        LowCardinality(String),
     role                                LowCardinality(String),
+    joined_role                         LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     synced_time_stamp                   DateTime64(3, 'UTC'),
     synced_time                         Int64,
     task_dates                          Date32,
@@ -1345,6 +1363,7 @@ CREATE TABLE IF NOT EXISTS muster_roll_entity (
     user_name                           LowCardinality(String),
     name_of_user                        LowCardinality(String),
     role                                LowCardinality(String),
+    joined_role                         LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
     
      -- Flattened Boundary Hierarchy Fields
     level_one_code                      LowCardinality(String),
@@ -1390,6 +1409,7 @@ CREATE TABLE IF NOT EXISTS device_token_entity (
     user_roles                          String,
     user_name                           LowCardinality(String),
     role                                LowCardinality(String),
+    joined_role                         LowCardinality(String) DEFAULT role,  -- old rows: the ranked role; the DAG writes the joined value
 
      -- Flattened Boundary Hierarchy Fields
     level_one_code                      LowCardinality(String),

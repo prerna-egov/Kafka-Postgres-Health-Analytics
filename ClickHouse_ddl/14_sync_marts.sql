@@ -20,6 +20,8 @@ SELECT
     level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
     level_six_code, level_seven_code, level_eight_code, level_nine_code,
     role,
+    joined_role,
+    task_dates,
     src,
     user_id,
     user_name,
@@ -36,14 +38,18 @@ FROM
         level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
         level_six_code, level_seven_code, level_eight_code, level_nine_code,
         toString(role) AS role,
+        toString(joined_role) AS joined_role,
+        toDate32(0) AS task_dates,   -- the roster has no record day (the dashboards use the project window)
         'CREATED' AS src,
         toString(user_id)      AS user_id,
         toString(user_name)    AS user_name,
         toString(name_of_user) AS name_of_user
     FROM analytics.project_staff_entity FINAL
     WHERE user_id != ''
-      AND role IN ('DISTRIBUTOR','WAREHOUSE_MANAGER','NATIONAL_SUPERVISOR',
-                   'PROVINCIAL_SUPERVISOR','DISTRICT_SUPERVISOR','TEAM_SUPERVISOR', 'REGISTRAR', 'HEALTH_FACILITY_WORKER')
+      -- No role filter: the ITN DSS "users created" cards and "sync rate by
+      -- district" count every staff role (e.g. DISTRIBUTOR_REGISTRAR in Gabon),
+      -- and the SYNCED legs below were never filtered. Queries that need a
+      -- cadre filter on role at read time (KPI 35-38 already do).
 
     UNION ALL
     /* SYNCED -- household */
@@ -54,6 +60,8 @@ FROM
         level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
         level_six_code, level_seven_code, level_eight_code, level_nine_code,
         toString(role) AS role,
+        toString(joined_role) AS joined_role,
+        task_dates,                  -- the record's day (Kibana user-sync Data.taskDates)
         'SYNCED' AS src,
         '' AS user_id,
         toString(user_name)    AS user_name,
@@ -70,6 +78,8 @@ FROM
         level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
         level_six_code, level_seven_code, level_eight_code, level_nine_code,
         toString(role) AS role,
+        toString(joined_role) AS joined_role,
+        task_dates,                  -- the record's day (Kibana user-sync Data.taskDates)
         'SYNCED' AS src,
         '' AS user_id,
         toString(user_name)    AS user_name,
@@ -86,6 +96,8 @@ FROM
         level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
         level_six_code, level_seven_code, level_eight_code, level_nine_code,
         toString(role) AS role,
+        toString(joined_role) AS joined_role,
+        task_dates,                  -- the record's day (Kibana user-sync Data.taskDates)
         'SYNCED' AS src,
         '' AS user_id,
         toString(user_name)    AS user_name,
@@ -102,6 +114,8 @@ FROM
         level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
         level_six_code, level_seven_code, level_eight_code, level_nine_code,
         toString(role) AS role,
+        toString(joined_role) AS joined_role,
+        task_dates,                  -- the record's day (Kibana user-sync Data.taskDates)
         'SYNCED' AS src,
         '' AS user_id,
         toString(user_name)    AS user_name,
@@ -113,7 +127,7 @@ GROUP BY
     tenant_id, campaign_number, hierarchy_type,
     level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
     level_six_code, level_seven_code, level_eight_code, level_nine_code,
-    role, src, user_id, user_name, name_of_user;
+    role, joined_role, task_dates, src, user_id, user_name, name_of_user;
 
 
 -- 2. mv_dm_cdd_sync_hourly -> dm_cdd_sync_hourly    (KPI 10)
@@ -134,6 +148,8 @@ SELECT
     level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
     level_six_code, level_seven_code, level_eight_code, level_nine_code,
     toString(role)                   AS role,
+    toString(joined_role)            AS joined_role,
+    task_dates,                      -- the record's day (Kibana Data.taskDates), for the Dates filter
     toStartOfHour(synced_time_stamp) AS synced_hour,
     toString(user_name)              AS user_name,
     toUInt64(count())                AS records
@@ -142,28 +158,28 @@ FROM
     SELECT tenant_id, campaign_number, hierarchy_type,
            level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
            level_six_code, level_seven_code, level_eight_code, level_nine_code,
-           role, user_name, synced_time_stamp
+           role, joined_role, task_dates, user_name, synced_time_stamp
     FROM analytics.household_entity FINAL
     WHERE user_name != '' AND synced_time_stamp > toDateTime64(0, 3)
     UNION ALL
     SELECT tenant_id, campaign_number, hierarchy_type,
            level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
            level_six_code, level_seven_code, level_eight_code, level_nine_code,
-           role, user_name, synced_time_stamp
+           role, joined_role, task_dates, user_name, synced_time_stamp
     FROM analytics.household_member_entity FINAL
     WHERE user_name != '' AND synced_time_stamp > toDateTime64(0, 3)
     UNION ALL
     SELECT tenant_id, campaign_number, hierarchy_type,
            level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
            level_six_code, level_seven_code, level_eight_code, level_nine_code,
-           role, user_name, synced_time_stamp
+           role, joined_role, task_dates, user_name, synced_time_stamp
     FROM analytics.project_task_entity FINAL
     WHERE user_name != '' AND synced_time_stamp > toDateTime64(0, 3)
     UNION ALL
     SELECT tenant_id, campaign_number, hierarchy_type,
            level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
            level_six_code, level_seven_code, level_eight_code, level_nine_code,
-           role, user_name, synced_time_stamp
+           role, joined_role, task_dates, user_name, synced_time_stamp
     FROM analytics.stock_entity FINAL
     WHERE user_name != '' AND synced_time_stamp > toDateTime64(0, 3)
 )
@@ -171,4 +187,4 @@ GROUP BY
     tenant_id, campaign_number, hierarchy_type,
     level_one_code, level_two_code, level_three_code, level_four_code, level_five_code,
     level_six_code, level_seven_code, level_eight_code, level_nine_code,
-    role, synced_hour, user_name;
+    role, joined_role, task_dates, synced_hour, user_name;

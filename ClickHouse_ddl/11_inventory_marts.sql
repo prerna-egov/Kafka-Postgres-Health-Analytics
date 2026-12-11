@@ -24,6 +24,8 @@
 --     Data.physicalCount        -> stock_entity.physical_count   (there is no `quantity` column on stock)
 --     Data.facilityId / Name / Type
 --                               -> stock_entity.facility_id / facility_name / facility_type
+--     Data.transactingFacilityId / Name / Type
+--                               -> stock_entity.transacting_facility_id / _name / _type
 --     Data.additionalDetails.lat / .lng
 --                               -> stock_campaign_field keys lat / lng (value_number)
 --     Data.stockReconciliation.physicalCount
@@ -148,6 +150,8 @@ SET allow_experimental_refreshable_materialized_view = 1;
 -- verbatim so the mart stays a faithful image of the source vocabulary, and
 -- consumers match on it directly. (dm_stock_balance does normalize case,
 -- because it collapses the column away and has to decide.)
+--
+-- transacting_facility_* (the other party) gives totals per distribution point.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_stock_transactions
 REFRESH EVERY 80 YEAR
 TO dm_stock_transactions
@@ -169,10 +173,38 @@ SELECT
     facility_id,
     facility_name,
     facility_type,
+    transacting_facility_id,
+    transacting_facility_name,
+    transacting_facility_type,
     event_type,
     reason,
+    -- ITN DSS: additionalDetails.stockEntryType / .status, read the same way as
+    -- KPI 31 in 13_kpi_queries.sql.
+    JSONExtractString(
+        arrayFirst(field -> JSONExtractString(field, 'key') = 'stockEntryType',
+                   JSONExtractArrayRaw(additional_fields, 'fields')),
+        'value')                 AS stock_entry_type,
+    JSONExtractString(
+        arrayFirst(field -> JSONExtractString(field, 'key') = 'status',
+                   JSONExtractArrayRaw(additional_fields, 'fields')),
+        'value')                 AS stock_status,
+    -- Sierra Leone ITN DSS (2026-12-07): the record answers an earlier issue when it carries
+    -- originalIssueClientReferenceId, 0 for campaigns without the key (Gabon).
+    toUInt8(JSONExtractString(
+        arrayFirst(field -> JSONExtractString(field, 'key') = 'originalIssueClientReferenceId',
+                   JSONExtractArrayRaw(additional_fields, 'fields')),
+        'value') != '')          AS has_original_issue,
+    user_name,
+    role,
+    joined_role,
+    task_dates,                  -- Kibana Data.taskDates: the record's day (Dates filter)
     sum(toInt64(physical_count)) AS quantity_sum,
-    toUInt64(count())            AS transaction_count
+    toUInt64(count())            AS transaction_count,
+    -- Sierra Leone: quantity the distribution point actually received (number or numeric text), 0 elsewhere.
+    toInt64(sum(toFloat64OrZero(replaceAll(JSONExtractRaw(
+        arrayFirst(field -> JSONExtractString(field, 'key') = 'actualQuantityReceived',
+                   JSONExtractArrayRaw(additional_fields, 'fields')),
+        'value'), '"', '')))) AS actual_quantity_received
 FROM stock_entity FINAL
 GROUP BY
     tenant_id,
@@ -191,8 +223,18 @@ GROUP BY
     facility_id,
     facility_name,
     facility_type,
+    transacting_facility_id,
+    transacting_facility_name,
+    transacting_facility_type,
     event_type,
-    reason;
+    reason,
+    stock_entry_type,
+    stock_status,
+    has_original_issue,
+    user_name,
+    role,
+    joined_role,
+    task_dates;
 
 
 -- 2. mv_dm_stock_facility_points -> dm_stock_facility_points
@@ -314,3 +356,77 @@ GROUP BY
     facility_id,
     facility_name,
     product_name;
+
+-- 4. mv_dm_stock_bales -> dm_stock_bales
+--
+-- Bale scanning per facility and user, for the Kibana ITN inventory page.
+-- balesQuantity / actualBaleScans / manualBaleScans come from
+-- stock_campaign_field, joined on the stock version; numbers may arrive typed
+-- 'number' or as numeric strings.
+-- Sierra Leone ITN DSS (2026-12-07): bales received are actualBalesReceived (a number); scanned bales are stored one
+-- barcode per numbered key -- baleScannedStock1, baleScannedStock2, ... and baleScannedStockManual1, ... -- so the
+-- scanned / manual totals (the DSS's balesScannedStock / baleScannedStockManual) are the COUNT of those keys.
+-- Checked in silver 2026-12-07: Gabon carries none of these keys, so Gabon rows are the same as before.
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_stock_bales
+REFRESH EVERY 80 YEAR
+TO dm_stock_bales
+AS
+WITH
+stock_bale_fields AS (
+    SELECT
+        id,
+        last_modified_time,
+        toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'balesQuantity'))   AS bales_quantity,
+        toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'actualBaleScans')) AS actual_bale_scans,
+        toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'manualBaleScans')) AS manual_bale_scans,
+        sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'actualBalesReceived') AS actual_bales_received,
+        sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'balesQuantity')       AS bales_quantity_exact,
+        toInt64(countIf(match(key, '^baleScannedStock[0-9]+$')))       AS bales_scanned_stock,
+        toInt64(countIf(match(key, '^baleScannedStockManual[0-9]+$'))) AS bale_scanned_stock_manual
+    FROM stock_campaign_field FINAL
+    WHERE key IN ('balesQuantity', 'actualBaleScans', 'manualBaleScans', 'actualBalesReceived')
+       OR match(key, '^baleScannedStock(Manual)?[0-9]+$')
+    GROUP BY id, last_modified_time
+)
+SELECT
+    stock.tenant_id        AS tenant_id,
+    stock.campaign_number  AS campaign_number,
+    stock.hierarchy_type   AS hierarchy_type,
+    stock.level_one_code   AS level_one_code,
+    stock.level_two_code   AS level_two_code,
+    stock.level_three_code AS level_three_code,
+    stock.level_four_code  AS level_four_code,
+    stock.level_five_code  AS level_five_code,
+    stock.level_six_code   AS level_six_code,
+    stock.level_seven_code AS level_seven_code,
+    stock.level_eight_code AS level_eight_code,
+    stock.level_nine_code  AS level_nine_code,
+    stock.facility_name    AS facility_name,
+    stock.user_name        AS user_name,
+    sum(bales.bales_quantity)    AS bales_quantity,
+    sum(bales.actual_bale_scans) AS actual_bale_scans,
+    sum(bales.manual_bale_scans) AS manual_bale_scans,
+    toUInt64(count())            AS transaction_count,
+    sum(bales.actual_bales_received)     AS actual_bales_received,
+    sum(bales.bales_quantity_exact)      AS bales_quantity_exact,
+    sum(bales.bales_scanned_stock)       AS bales_scanned_stock,
+    sum(bales.bale_scanned_stock_manual) AS bale_scanned_stock_manual
+FROM stock_entity AS stock FINAL
+INNER JOIN stock_bale_fields AS bales
+    ON  bales.id = stock.id
+    AND bales.last_modified_time = stock.last_modified_time
+GROUP BY
+    tenant_id,
+    campaign_number,
+    hierarchy_type,
+    level_one_code,
+    level_two_code,
+    level_three_code,
+    level_four_code,
+    level_five_code,
+    level_six_code,
+    level_seven_code,
+    level_eight_code,
+    level_nine_code,
+    facility_name,
+    user_name;

@@ -8,8 +8,9 @@
 --
 -- LOGIC only, mirroring the 07/08 split. The target tables
 -- (dm_smc_administered_base, dm_smc_adverse_events, dm_stock_balance, dm_campaign_daily_progress,
--- dm_campaign_gender_breakdown, dm_zero_dose_daily_by_node, dm_missed_children_daily_by_node) are defined in
--- 07_mart_tables.sql as items 11, 13, 14, 25, 26, 27 and 28 and must be created BEFORE this file runs -- the
+-- dm_campaign_gender_breakdown, dm_zero_dose_daily_by_node, dm_missed_children_daily_by_node,
+-- dm_itn_household_deliveries) are defined in
+-- 07_mart_tables.sql as items 11, 13, 14, 25, 26, 27, 28 and 31 and must be created BEFORE this file runs -- the
 -- views below write into them via TO <table>.
 --
 -- Every silver source is ReplacingMergeTree, so every read uses FINAL.
@@ -1222,3 +1223,221 @@ GROUP BY
     level_eight_code,
     level_nine_code,
     product_name;
+
+
+-- 4. mv_dm_itn_household_deliveries -> dm_itn_household_deliveries
+--
+-- ITN campaign household tasks: visits, nets, households and people covered.
+-- Net scans come from project_task_campaign_field, joined on the task version
+-- like mv_dm_smc_administered_base. A number may arrive typed 'number' or as a
+-- numeric string; both are read. Two shapes are counted:
+--   codesScanned / manualCodes  numeric counts (UAT app)
+--   scanner                     one string of comma-separated codes, a manual
+--                               entry prefixed '(manual)' (Gabon production):
+--                               'a, b, c' = 3 scanned, '(manual)x' = 1 manual.
+--                               Same as Kibana's qrScans / manualScans.
+-- cycle_index (Kibana Phase): the task's cycleIndex; when it has none
+-- (0 / NOT_APPLICABLE), successful deliveries take the project's cycleIndex
+-- (project additional_details {"cycleIndex": ["01"]}), as Kibana does.
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_itn_household_deliveries
+REFRESH EVERY 80 YEAR
+TO dm_itn_household_deliveries
+AS
+WITH
+task_campaign_fields AS (
+    SELECT
+        id,
+        last_modified_time,
+        -- trimmed like Java String.trim() (chars <= 0x20, incl. the GS1 separator 0x1D), as in Kibana
+        arrayFilter(x -> x != '', arrayMap(x -> replaceRegexpAll(x, '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                          splitByChar(',', anyIf(value_string, key = 'scanner')))) AS scanner_codes,
+        toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'codesScanned'))
+            + toInt64(length(arrayFilter(x -> NOT startsWith(x, '(manual)'), scanner_codes))) AS codes_scanned,
+        toInt64(sumIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'manualCodes'))
+            + toInt64(length(arrayFilter(x -> startsWith(x, '(manual)'), scanner_codes)))     AS manual_codes,
+        toUInt8(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'cycleIndex')) AS cycle_index
+    FROM project_task_campaign_field FINAL
+    WHERE key IN ('codesScanned', 'manualCodes', 'cycleIndex', 'scanner')
+    GROUP BY id, last_modified_time
+),
+project_cycles AS (
+    SELECT project_id,
+           toUInt8OrZero(arrayElement(any(JSONExtract(additional_details, 'cycleIndex', 'Array(String)')), 1)) AS cycle_index
+    FROM project_entity FINAL
+    WHERE project_id != ''
+    GROUP BY project_id
+),
+tasks_with_campaign_fields AS (
+    SELECT
+        task.*,
+        fields.codes_scanned AS codes_scanned,
+        fields.manual_codes  AS manual_codes,
+        if(fields.cycle_index > 0, fields.cycle_index,
+           if(task.administration_status = 'ADMINISTRATION_SUCCESS', projects.cycle_index, toUInt8(0))) AS cycle_index
+    FROM project_task_entity AS task FINAL
+    LEFT JOIN task_campaign_fields AS fields
+        ON  fields.id = task.id
+        AND fields.last_modified_time = task.last_modified_time
+    LEFT JOIN project_cycles AS projects
+        ON  projects.project_id = task.project_id
+    WHERE task.delivered_to = 'HOUSEHOLD'
+)
+SELECT
+    tenant_id,
+    campaign_number,
+    hierarchy_type,
+    level_one_code,
+    level_two_code,
+    level_three_code,
+    level_four_code,
+    level_five_code,
+    level_six_code,
+    level_seven_code,
+    level_eight_code,
+    level_nine_code,
+    task_dates                                              AS event_date,
+    administration_status,
+    is_delivered,
+    product_name,
+    user_name,
+    delivery_comments,
+    role,
+    joined_role,
+    cycle_index,
+    uniqExactState(project_beneficiary_client_reference_id) AS households_uniq,
+    toUInt64(count())                                       AS task_rows,
+    toInt64(sum(quantity))                                  AS quantity_sum,
+    toInt64(sum(member_count))                              AS member_count_sum,
+    toInt64(sum(codes_scanned))                             AS codes_scanned_sum,
+    toInt64(sum(manual_codes))                              AS manual_codes_sum
+FROM tasks_with_campaign_fields
+GROUP BY
+    tenant_id,
+    campaign_number,
+    hierarchy_type,
+    level_one_code,
+    level_two_code,
+    level_three_code,
+    level_four_code,
+    level_five_code,
+    level_six_code,
+    level_seven_code,
+    level_eight_code,
+    level_nine_code,
+    event_date,
+    administration_status,
+    is_delivered,
+    product_name,
+    user_name,
+    delivery_comments,
+    role,
+    joined_role,
+    cycle_index;
+
+
+-- 5. mv_dm_itn_net_codes -> dm_itn_net_codes
+--
+-- One row per net code per source: every code on a household task version,
+-- counted. Two shapes are read:
+--   codesScannedList / manualCodesList  arrays of codes (UAT app)
+--   scanner                             one string of comma-separated codes, a
+--                                       typed code prefixed '(manual)' (Gabon
+--                                       production): 'a, (manual)b' = scanned a,
+--                                       manual b. Split as for Kibana's lists.
+-- cycle_index is the task's cycleIndex, for the Kibana Phase filter.
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_dm_itn_net_codes
+REFRESH EVERY 80 YEAR
+TO dm_itn_net_codes
+AS
+WITH
+code_lists AS (
+    SELECT id, last_modified_time,
+           if(key = 'codesScannedList', 'SCANNED', 'MANUAL') AS code_source,
+           value_array AS code_list
+    FROM project_task_campaign_field FINAL
+    WHERE key IN ('codesScannedList', 'manualCodesList')
+      AND value_type = 'array'
+    UNION ALL
+    SELECT id, last_modified_time, source.1 AS code_source, source.2 AS code_list
+    FROM (
+        SELECT id, last_modified_time,
+               -- trim like Java String.trim() in the Kibana transformer: every char <= 0x20, so the GS1
+               -- separator (0x1D) that starts a scanned GS1 code goes too
+               arrayFilter(x -> x != '', arrayMap(x -> replaceRegexpAll(x, '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                                 splitByChar(',', value_string))) AS codes
+        FROM project_task_campaign_field FINAL
+        WHERE key = 'scanner'
+    )
+    ARRAY JOIN [('SCANNED', arrayFilter(c -> NOT startsWith(c, '(manual)'), codes)),
+                ('MANUAL',  arrayMap(c -> replaceRegexpAll(substring(c, 9), '^[\\x00-\\x20]+|[\\x00-\\x20]+$', ''),
+                                     arrayFilter(c -> startsWith(c, '(manual)'), codes)))] AS source
+),
+task_cycles AS (
+    SELECT id, last_modified_time,
+           toUInt8(anyIf(if(value_type = 'number', value_number, toFloat64OrZero(value_string)), key = 'cycleIndex')) AS cycle_index
+    FROM project_task_campaign_field FINAL
+    WHERE key = 'cycleIndex'
+    GROUP BY id, last_modified_time
+),
+task_code_lists AS (
+    SELECT
+        task.tenant_id        AS tenant_id,
+        task.campaign_number  AS campaign_number,
+        task.hierarchy_type   AS hierarchy_type,
+        task.level_one_code   AS level_one_code,
+        task.level_two_code   AS level_two_code,
+        task.level_three_code AS level_three_code,
+        task.level_four_code  AS level_four_code,
+        task.level_five_code  AS level_five_code,
+        task.level_six_code   AS level_six_code,
+        task.level_seven_code AS level_seven_code,
+        task.level_eight_code AS level_eight_code,
+        task.level_nine_code  AS level_nine_code,
+        codes.code_source     AS code_source,
+        cycles.cycle_index    AS cycle_index,
+        codes.code_list       AS code_list
+    FROM project_task_entity AS task FINAL
+    INNER JOIN code_lists AS codes
+        ON  codes.id = task.id
+        AND codes.last_modified_time = task.last_modified_time
+    LEFT JOIN task_cycles AS cycles
+        ON  cycles.id = task.id
+        AND cycles.last_modified_time = task.last_modified_time
+    WHERE task.delivered_to = 'HOUSEHOLD'
+)
+SELECT
+    tenant_id,
+    campaign_number,
+    hierarchy_type,
+    level_one_code,
+    level_two_code,
+    level_three_code,
+    level_four_code,
+    level_five_code,
+    level_six_code,
+    level_seven_code,
+    level_eight_code,
+    level_nine_code,
+    code_source,
+    cycle_index,
+    code,
+    toUInt64(count()) AS occurrences
+FROM task_code_lists
+ARRAY JOIN code_list AS code
+WHERE code != ''
+GROUP BY
+    tenant_id,
+    campaign_number,
+    hierarchy_type,
+    level_one_code,
+    level_two_code,
+    level_three_code,
+    level_four_code,
+    level_five_code,
+    level_six_code,
+    level_seven_code,
+    level_eight_code,
+    level_nine_code,
+    code_source,
+    cycle_index,
+    code;
